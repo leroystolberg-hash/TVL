@@ -8,8 +8,9 @@ import { createEmbeddingEngine, type EmbeddingEngine } from './embedding/engine.
 import { ToolMMU, type ConcreteCall } from './mmu/pipeline.js';
 import { StandaloneEntityResolver, extractEntityReferences, type EntityResolver } from './mmu/entity.js';
 import { mapParametersDeterministic } from './mmu/param-mapper.js';
-import { createLogger, logVtiCall } from './observe/events.js';
+import { createLogger, logAuthCheck, logMcpCall, logProcessRestart, logVtiCall } from './observe/events.js';
 import { MetricsRegistry } from './observe/metrics.js';
+import { exportMetricsJson, exportMetricsPrometheus } from './observe/export.js';
 import { runMigrations } from './persistence/migrations.js';
 import { openDatabase } from './persistence/db.js';
 import { ProcessManager } from './process/manager.js';
@@ -21,6 +22,7 @@ import { NodeRuntimeSpawner } from './process/runtime-node.js';
 import { PythonRuntimeSpawner } from './process/runtime-python.js';
 import { RustRuntimeSpawner } from './process/runtime-rust.js';
 import { ToolRegistry } from './registry/store.js';
+import { healthToStatus } from './registry/health.js';
 import { indexToolSchemas } from './registry/indexer.js';
 import { ConnectionPool } from './transport/pool.js';
 import { StdioMcpClient } from './transport/mcp-client.js';
@@ -43,6 +45,10 @@ import type { RegisterServerInput, RegisteredServer, TvlApi, TvlStatus } from '.
 import { ChainStorage } from './compiler/storage.js';
 import { buildChainId } from './compiler/chain.js';
 import { detectPatterns } from './compiler/pattern.js';
+import { executeChain } from './compiler/executor.js';
+import { inferDataFlow } from './compiler/data-flow.js';
+import { classifyConfidence, decayConfidence } from './compiler/confidence.js';
+import { isProcessAlive, readProcessMemoryKb, updateHealthScoreEma } from './process/health-probe.js';
 
 export interface TvlCoreOptions {
   configPath?: string;
@@ -109,6 +115,13 @@ export class TvlCore implements TvlApi {
   private readonly logger: Logger;
   private readonly chainStorage;
   private callsSincePatternCheck = 0;
+  private readonly executionHistory: Array<{
+    sessionId: string;
+    call: VirtualCall;
+    result: VirtualResult;
+  }> = [];
+  private healthLoopTimer: NodeJS.Timeout | null = null;
+  private healthLoopRunning = false;
 
   constructor(options: TvlCoreOptions = {}) {
     this.config = options.config ?? loadConfig(options.configPath);
@@ -150,6 +163,18 @@ export class TvlCore implements TvlApi {
       this.embeddingEngine,
       this.authGraph,
       this.config.mmu,
+      undefined,
+      (payload) => {
+        this.metrics.incCounter('tvl_auth_checks_total', 1, {
+          provider: payload.provider,
+          result: payload.result,
+        });
+        logAuthCheck(this.logger, {
+          provider: payload.provider,
+          result: payload.result,
+          tool: payload.toolId,
+        });
+      },
     );
     this.chainStorage = new ChainStorage(this.db);
   }
@@ -184,18 +209,33 @@ export class TvlCore implements TvlApi {
   }
 
   async execute(rawCall: VirtualCall): Promise<VirtualResult> {
+    return this.executeInternal(rawCall, true);
+  }
+
+  private async executeInternal(rawCall: VirtualCall, allowCompiledChain: boolean): Promise<VirtualResult> {
     const startedAt = performance.now();
     const call = normalizeVirtualCall(parseVirtualCall(rawCall));
     const context = call.context ?? defaultContext();
     call.context = context;
     const key = buildTlbKey(call);
-    this.metrics.incCounter('tvl_vti_calls_total');
-    this.metrics.incCounter('tvl_tlb_lookups_total');
+
+    if (allowCompiledChain) {
+      const compiledChainResult = await this.tryExecuteCompiledChain(call);
+      if (compiledChainResult) {
+        this.metrics.incCounter('tvl_vti_calls_total', 1, { action: call.action, status: 'success' });
+        this.metrics.recordHistogram('tvl_vti_latency_ms', compiledChainResult.meta.latencyMs, {
+          action: call.action,
+        });
+        this.recordExecution(context.sessionId, call, compiledChainResult);
+        return compiledChainResult;
+      }
+    }
 
     let concrete: ConcreteCall;
     let source: ExecutionMeta['resolutionSource'] = 'mmu_resolve';
     const hit = this.tlb.lookup(key);
     if (hit) {
+      this.metrics.incCounter('tvl_tlb_lookups_total', 1, { result: 'hit' });
       const fromTlb = await this.fromTlbHit(call, hit);
       if (fromTlb) {
         concrete = fromTlb;
@@ -203,15 +243,27 @@ export class TvlCore implements TvlApi {
       } else {
         this.tlb.invalidate(key);
         concrete = await this.mmu.resolve(call);
+        this.metrics.incCounter('tvl_mmu_resolutions_total', 1, { phase_reached: 'phase4' });
+        this.metrics.recordHistogram('tvl_mmu_resolution_ms', concrete.trace.totalMs, { phase: 'total' });
+        this.metrics.recordHistogram('tvl_mmu_resolution_ms', concrete.trace.capabilityMatchingMs, {
+          phase: 'capability',
+        });
       }
     } else {
+      this.metrics.incCounter('tvl_tlb_lookups_total', 1, { result: 'miss' });
       concrete = await this.mmu.resolve(call);
+      this.metrics.incCounter('tvl_mmu_resolutions_total', 1, { phase_reached: 'phase4' });
+      this.metrics.recordHistogram('tvl_mmu_resolution_ms', concrete.trace.totalMs, { phase: 'total' });
+      this.metrics.recordHistogram('tvl_mmu_resolution_ms', concrete.trace.capabilityMatchingMs, {
+        phase: 'capability',
+      });
       this.seedTlbFromResolution(call, concrete);
     }
 
     try {
-      this.metrics.incCounter('tvl_mcp_calls_total');
+      const mcpStartedAt = performance.now();
       const mcpResult = await this.invokeConcreteCall(concrete);
+      const mcpLatencyMs = performance.now() - mcpStartedAt;
       const latencyMs = performance.now() - startedAt;
       const meta: ExecutionMeta = {
         resolvedTool: concrete.toolId,
@@ -229,12 +281,42 @@ export class TvlCore implements TvlApi {
         latencyMs,
         status: 'success',
       });
+      this.metrics.incCounter('tvl_vti_calls_total', 1, { action: call.action, status: 'success' });
+      this.metrics.recordHistogram('tvl_vti_latency_ms', latencyMs, { action: call.action });
+      this.metrics.incCounter('tvl_mcp_calls_total', 1, {
+        server: concrete.serverId,
+        tool: concrete.toolId,
+        status: 'success',
+      });
+      this.metrics.recordHistogram('tvl_mcp_call_ms', mcpLatencyMs, { server: concrete.serverId });
+      logMcpCall(this.logger, {
+        server: concrete.serverId,
+        tool: concrete.toolId,
+        status: 'success',
+        latencyMs: mcpLatencyMs,
+      });
       this.registry.updateToolStats(concrete.toolId, true, latencyMs);
       this.postExecutionChainMaintenance();
-      return { status: { type: 'success' }, data: mcpResult, summary: 'ok', meta };
+      const result: VirtualResult = { status: { type: 'success' }, data: mcpResult, summary: 'ok', meta };
+      this.recordExecution(context.sessionId, call, result);
+      return result;
     } catch (error) {
       const latencyMs = performance.now() - startedAt;
       this.logCall(context.sessionId, call, concrete, 'error', Math.round(latencyMs));
+      this.metrics.incCounter('tvl_vti_calls_total', 1, { action: call.action, status: 'error' });
+      this.metrics.recordHistogram('tvl_vti_latency_ms', latencyMs, { action: call.action });
+      this.metrics.incCounter('tvl_mcp_calls_total', 1, {
+        server: concrete.serverId,
+        tool: concrete.toolId,
+        status: 'error',
+      });
+      this.metrics.recordHistogram('tvl_mcp_call_ms', latencyMs, { server: concrete.serverId });
+      logMcpCall(this.logger, {
+        server: concrete.serverId,
+        tool: concrete.toolId,
+        status: 'error',
+        latencyMs,
+      });
       this.registry.updateToolStats(concrete.toolId, false, latencyMs);
       return {
         status: {
@@ -252,6 +334,159 @@ export class TvlCore implements TvlApi {
         },
       };
     }
+  }
+
+  private async tryExecuteCompiledChain(call: VirtualCall): Promise<VirtualResult | null> {
+    const chains = this.chainStorage
+      .listActive()
+      .filter(
+        (chain) =>
+          chain.confidence > this.config.compiler.deactivationThreshold &&
+          this.chainMatchesTrigger(call, chain),
+      )
+      .sort((left, right) => right.confidence - left.confidence);
+
+    for (const chain of chains) {
+      const startedAt = performance.now();
+      try {
+        const result = await executeChain(chain, call, async (stepCall) =>
+          this.executeInternal(stepCall, false),
+        );
+        const latencyMs = performance.now() - startedAt;
+        if (result.status.type !== 'success') {
+          this.metrics.incCounter('tvl_chain_executions_total', 1, {
+            chain_id: chain.id,
+            status: 'failed',
+          });
+          this.updateChainAfterExecution(chain, false, latencyMs);
+          continue;
+        }
+        this.metrics.incCounter('tvl_chain_executions_total', 1, {
+          chain_id: chain.id,
+          status: 'success',
+        });
+        this.updateChainAfterExecution(chain, true, latencyMs);
+        this.logger.info({ chainId: chain.id, latencyMs }, 'compiled_chain_execution');
+        return {
+          ...result,
+          meta: {
+            ...result.meta,
+            resolutionSource: 'compiled_chain',
+            latencyMs,
+          },
+        };
+      } catch {
+        const latencyMs = performance.now() - startedAt;
+        this.metrics.incCounter('tvl_chain_executions_total', 1, {
+          chain_id: chain.id,
+          status: 'error',
+        });
+        this.updateChainAfterExecution(chain, false, latencyMs);
+      }
+    }
+
+    return null;
+  }
+
+  private chainMatchesTrigger(
+    call: VirtualCall,
+    chain: ReturnType<ChainStorage['listActive']>[number],
+  ): boolean {
+    const first = [...chain.steps].sort((left, right) => left.order - right.order)[0];
+    if (!first) return false;
+    if (call.action !== first.action) return false;
+    if (typeof first.channel === 'string') {
+      return typeof call.via === 'string' && call.via === first.channel;
+    }
+    return true;
+  }
+
+  private updateChainAfterExecution(
+    chain: ReturnType<ChainStorage['listActive']>[number],
+    success: boolean,
+    latencyMs: number,
+  ): void {
+    const nextExecutionCount = chain.executionCount + 1;
+    const nextSuccessCount = chain.successCount + (success ? 1 : 0);
+    const nextConfidence = success
+      ? Math.min(1, chain.confidence + this.config.compiler.confidenceDecayAlpha)
+      : decayConfidence(chain.confidence, this.config.compiler.confidenceDecayAlpha, 1);
+    const avgTotalLatencyMs =
+      (chain.avgTotalLatencyMs * chain.executionCount + latencyMs) / Math.max(nextExecutionCount, 1);
+
+    const classification = classifyConfidence(
+      nextConfidence,
+      this.config.compiler.deactivationThreshold,
+      this.config.compiler.deletionThreshold,
+    );
+    if (classification === 'delete') {
+      this.chainStorage.delete(chain.id);
+      return;
+    }
+
+    this.chainStorage.upsert({
+      ...chain,
+      executionCount: nextExecutionCount,
+      successCount: nextSuccessCount,
+      confidence: nextConfidence,
+      avgTotalLatencyMs,
+      lastExecuted: Date.now(),
+    });
+    if (classification === 'deactivated') {
+      this.chainStorage.deactivate(chain.id);
+    }
+  }
+
+  private recordExecution(sessionId: string, call: VirtualCall, result: VirtualResult): void {
+    if (result.status.type !== 'success') return;
+    this.executionHistory.push({ sessionId, call, result });
+    if (this.executionHistory.length > 500) {
+      this.executionHistory.splice(0, this.executionHistory.length - 500);
+    }
+  }
+
+  private inferStepParamBindings(call: VirtualCall | undefined): Record<string, { type: 'from_original'; field: string }> {
+    if (!call) return {};
+    const bindings: Record<string, { type: 'from_original'; field: string }> = {};
+    const directFields: Array<keyof VirtualCall> = [
+      'target',
+      'content',
+      'query',
+      'condition',
+      'operation',
+      'via',
+      'source',
+      'destination',
+      'when',
+    ];
+    for (const field of directFields) {
+      if (call[field] !== undefined) {
+        bindings[String(field)] = { type: 'from_original', field: String(field) };
+      }
+    }
+    if (call.opts && typeof call.opts === 'object') {
+      for (const key of Object.keys(call.opts)) {
+        bindings[`opts.${key}`] = { type: 'from_original', field: `opts.${key}` };
+      }
+    }
+    return bindings;
+  }
+
+  private findExecutionSlice(
+    sequence: VirtualAction[],
+  ): Array<{ call: VirtualCall; result: VirtualResult }> | null {
+    if (sequence.length === 0) return null;
+    for (let start = 0; start <= this.executionHistory.length - sequence.length; start += 1) {
+      const slice = this.executionHistory.slice(start, start + sequence.length);
+      if (slice.length !== sequence.length) continue;
+      const sessionId = slice[0].sessionId;
+      const sameSession = slice.every((entry) => entry.sessionId === sessionId);
+      if (!sameSession) continue;
+      const sameActions = slice.every((entry, index) => entry.call.action === sequence[index]);
+      if (!sameActions) continue;
+      return slice.map((entry) => ({ call: entry.call, result: entry.result }));
+    }
+    return null;
   }
 
   async registerServer(input: RegisterServerInput): Promise<RegisteredServer> {
@@ -305,7 +540,13 @@ export class TvlCore implements TvlApi {
     const chains = this.chainStorage.listActive();
     this.metrics.setGauge('tvl_tlb_size', this.tlb.size());
     this.metrics.setGauge('tvl_tlb_hit_rate', this.tlb.hitRate());
-    this.metrics.setGauge('tvl_servers_total', servers.length);
+    const statusCounts = new Map<string, number>();
+    for (const server of servers) {
+      statusCounts.set(server.status.type, (statusCounts.get(server.status.type) ?? 0) + 1);
+    }
+    for (const [status, count] of statusCounts.entries()) {
+      this.metrics.setGauge('tvl_servers_total', count, { status });
+    }
     this.metrics.setGauge('tvl_chains_active', chains.length);
     return {
       servers,
@@ -313,6 +554,114 @@ export class TvlCore implements TvlApi {
       tlbHitRate: this.tlb.hitRate(),
       chainsActive: chains.length,
     };
+  }
+
+  async serve(): Promise<void> {
+    if (this.healthLoopTimer) return;
+    await this.healthCheckOnce();
+    const intervalMs = Math.max(1_000, this.config.process.healthCheckIntervalSecs * 1_000);
+    this.healthLoopTimer = setInterval(() => {
+      void this.healthCheckOnce();
+    }, intervalMs);
+  }
+
+  async healthCheckOnce(): Promise<void> {
+    if (this.healthLoopRunning) return;
+    this.healthLoopRunning = true;
+    try {
+      for (const proc of this.processManager.list()) {
+        const server = this.registry.getServer(proc.serverId);
+        if (!server) continue;
+
+        if (!isProcessAlive(proc.pid)) {
+          await this.restartServerProcess(proc.serverId, 'dead_process');
+          continue;
+        }
+
+        const rssKb = readProcessMemoryKb(proc.pid);
+        const memoryLimitKb = 512 * 1024;
+        if (rssKb !== null && rssKb > memoryLimitKb * 1.5) {
+          await this.restartServerProcess(proc.serverId, 'memory_limit_exceeded');
+          continue;
+        }
+
+        const startedAt = performance.now();
+        try {
+          const managed = this.processManager.get(proc.serverId);
+          if (!managed) {
+            await this.restartServerProcess(proc.serverId, 'missing_process');
+            continue;
+          }
+          const client = await this.pool.getOrCreate(
+            proc.serverId,
+            async () => new StdioMcpClient(this.toStdio(managed.process)),
+          );
+          await client.initialize();
+          await this.withTimeout(client.listTools(), 5_000);
+          const latencyMs = performance.now() - startedAt;
+          this.applyServerHealth(proc.serverId, true, latencyMs);
+        } catch {
+          this.applyServerHealth(proc.serverId, false, 0);
+        }
+      }
+    } finally {
+      this.healthLoopRunning = false;
+    }
+  }
+
+  private async restartServerProcess(serverId: string, reason: string): Promise<void> {
+    const server = this.registry.getServer(serverId);
+    if (!server) return;
+    this.metrics.incCounter('tvl_process_restarts_total', 1, { server: serverId, reason });
+    logProcessRestart(this.logger, { server: serverId, reason });
+    await this.pool.remove(serverId).catch(() => undefined);
+    await this.processManager.stop(serverId).catch(() => undefined);
+    await this.processManager.start(serverId, server.runtime);
+    this.applyServerHealth(serverId, false, 0);
+  }
+
+  private applyServerHealth(serverId: string, success: boolean, latencyMs: number): void {
+    const server = this.registry.getServer(serverId);
+    if (!server) return;
+    const healthScore = updateHealthScoreEma(server.healthScore, success, 0.1);
+    const updatedStatus = healthToStatus(healthScore);
+    this.registry.upsertServer({
+      ...server,
+      status: updatedStatus,
+      healthScore,
+      lastSeen: Date.now(),
+    });
+    if (latencyMs > 0) {
+      this.metrics.recordHistogram('tvl_mcp_call_ms', latencyMs, { server: serverId });
+    }
+  }
+
+  private withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`timeout_after_${timeoutMs}ms`));
+      }, timeoutMs);
+      promise.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error: unknown) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  exportMetrics(format: 'prometheus' | 'json' = 'prometheus'): string {
+    return format === 'json'
+      ? exportMetricsJson(this.metrics)
+      : exportMetricsPrometheus(this.metrics);
+  }
+
+  getMetricsSnapshot(): ReturnType<MetricsRegistry['snapshot']> {
+    return this.metrics.snapshot();
   }
 
   async listChains(): Promise<ReturnType<ChainStorage['listActive']>> {
@@ -328,6 +677,11 @@ export class TvlCore implements TvlApi {
   }
 
   async shutdown(): Promise<void> {
+    if (this.healthLoopTimer) {
+      clearInterval(this.healthLoopTimer);
+      this.healthLoopTimer = null;
+    }
+    this.healthLoopRunning = false;
     this.tlbPersistence.save(this.tlb.entriesSnapshot());
     await this.pool.closeAll();
     await this.processManager.shutdownAll();
@@ -384,6 +738,16 @@ export class TvlCore implements TvlApi {
     if (!server) throw new Error(`server_not_registered:${concrete.serverId}`);
     let managed = this.processManager.get(concrete.serverId);
     if (!managed || managed.process.killed || managed.process.exitCode !== null) {
+      const reason = !managed
+        ? 'missing_process'
+        : managed.process.killed
+          ? 'killed'
+          : 'exited';
+      this.metrics.incCounter('tvl_process_restarts_total', 1, {
+        server: concrete.serverId,
+        reason,
+      });
+      logProcessRestart(this.logger, { server: concrete.serverId, reason });
       await this.pool.remove(concrete.serverId).catch(() => undefined);
       if (managed) {
         await this.processManager.stop(concrete.serverId).catch(() => undefined);
@@ -393,7 +757,9 @@ export class TvlCore implements TvlApi {
     const client = await this.pool.getOrCreate(concrete.serverId, async () => new StdioMcpClient(this.toStdio(managed.process)));
     try {
       await client.initialize();
-      const result = await client.callTool(concrete.toolId.split('.').at(-1) ?? concrete.toolId, concrete.params);
+      const tool = this.registry.getTool(concrete.toolId);
+      const toolName = tool?.name ?? concrete.toolId.split('.').at(-1) ?? concrete.toolId;
+      const result = await client.callTool(toolName, concrete.params);
       breaker.recordSuccess();
       return result;
     } catch (error) {
@@ -456,12 +822,22 @@ export class TvlCore implements TvlApi {
     const patterns = detectPatterns(entries, this.config.compiler.minExecutionsToCompile);
     for (const pattern of patterns) {
       const id = buildChainId(pattern.sequence);
+      const executionSlice = this.findExecutionSlice(pattern.sequence);
+      const dataFlow = executionSlice ? inferDataFlow(executionSlice) : [];
       const chain = {
         id,
         triggerEmbedding: new Float32Array(this.config.mmu.embeddingDimension),
         triggerExamples: [pattern.sequence.join(' -> ')],
-        steps: pattern.sequence.map((action, index) => ({ order: index, action, paramBindings: {} })),
-        dataFlow: [],
+        steps: pattern.sequence.map((action, index) => ({
+          order: index,
+          action,
+          channel:
+            executionSlice && typeof executionSlice[index]?.call.via === 'string'
+              ? executionSlice[index].call.via
+              : undefined,
+          paramBindings: this.inferStepParamBindings(executionSlice?.[index]?.call),
+        })),
+        dataFlow,
         executionCount: pattern.frequency,
         successCount: pattern.frequency,
         confidence: 1,

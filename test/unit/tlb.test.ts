@@ -66,5 +66,50 @@ describe('ToolTLB', () => {
     const loaded = persistence.load(365);
     expect(loaded).toHaveLength(2);
   });
-});
 
+  it('removes entries by server and ignores unknown servers', () => {
+    const db = new Database(':memory:');
+    db.exec(`
+      CREATE TABLE tlb_entries (
+        key_hash TEXT PRIMARY KEY,
+        key_json TEXT NOT NULL,
+        entry_json TEXT NOT NULL,
+        hit_count INTEGER DEFAULT 0,
+        last_used TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+    const persistence = new TlbPersistence(db);
+    persistence.save([
+      entry({ serverId: 's1' }),
+      entry({ key: { action: VirtualAction.Fetch }, serverId: 's2' }),
+      entry({ key: { action: VirtualAction.Store }, serverId: 's1' }),
+    ]);
+
+    expect(persistence.removeByServer('missing')).toBe(0);
+    expect(persistence.removeByServer('s1')).toBe(2);
+    const loaded = persistence.load(365);
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]?.serverId).toBe('s2');
+  });
+
+  it('filters stale entries during load', () => {
+    const db = new Database(':memory:');
+    db.exec(`
+      CREATE TABLE tlb_entries (
+        key_hash TEXT PRIMARY KEY,
+        key_json TEXT NOT NULL,
+        entry_json TEXT NOT NULL,
+        hit_count INTEGER DEFAULT 0,
+        last_used TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+    const persistence = new TlbPersistence(db);
+    persistence.save([entry()]);
+
+    db.prepare("UPDATE tlb_entries SET last_used = datetime('now', '-40 days')").run();
+    expect(persistence.load(30)).toHaveLength(0);
+    expect(persistence.load(365)).toHaveLength(1);
+  });
+});

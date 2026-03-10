@@ -3,7 +3,13 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import which from 'which';
 import { describe, expect, it } from 'vitest';
 
-import { probeProcessHealth } from '../../src/process/health-probe.js';
+import {
+  isProcessAlive,
+  parseVmRssKb,
+  probeProcessHealth,
+  readProcessMemoryKb,
+  updateHealthScoreEma,
+} from '../../src/process/health-probe.js';
 import { ProcessManager, ProcessError, type ManagedProcess, type RuntimeSpawner } from '../../src/process/manager.js';
 import { DotnetRuntimeSpawner } from '../../src/process/runtime-dotnet.js';
 import { GenericRuntimeSpawner } from '../../src/process/runtime-generic.js';
@@ -21,7 +27,7 @@ function fakeProcess(partial: Partial<ChildProcess> = {}): ChildProcess {
 
 function fakeManaged(partial: Partial<ManagedProcess> = {}): ManagedProcess {
   return {
-    pid: 1,
+    pid: process.pid,
     process: fakeProcess(),
     runtime: 'generic',
     startedAt: Date.now(),
@@ -33,7 +39,7 @@ function fakeManaged(partial: Partial<ManagedProcess> = {}): ManagedProcess {
 
 describe('Process runtime and health', () => {
   it('returns dead status for finished process', async () => {
-    const result = await probeProcessHealth(fakeManaged({ process: fakeProcess({ killed: true }) }));
+    const result = await probeProcessHealth(fakeManaged({ pid: -1, process: fakeProcess({ killed: true }) }));
     expect(result).toEqual({ alive: false, status: 'dead' });
   });
 
@@ -73,6 +79,36 @@ describe('Process runtime and health', () => {
     } finally {
       child.kill('SIGKILL');
     }
+  });
+
+  it('parses VmRSS and reads mocked /proc memory data', () => {
+    expect(parseVmRssKb('VmRSS:\t12345 kB\n')).toBe(12345);
+    expect(
+      readProcessMemoryKb(42, {
+        platform: 'linux',
+        exists: () => true,
+        readText: () => 'Name:\ttest\nVmRSS:\t2048 kB\n',
+      }),
+    ).toBe(2048);
+    expect(readProcessMemoryKb(42, { platform: 'win32' })).toBeNull();
+  });
+
+  it('checks process liveness using kill(pid, 0)', async () => {
+    const child = spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'ignore'] });
+    try {
+      expect(isProcessAlive(child.pid ?? -1)).toBe(true);
+    } finally {
+      child.kill('SIGKILL');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(isProcessAlive(child.pid ?? -1)).toBe(false);
+  });
+
+  it('updates health score with EMA', () => {
+    const improved = updateHealthScoreEma(0.5, true, 0.1);
+    const degraded = updateHealthScoreEma(0.5, false, 0.1);
+    expect(improved).toBeCloseTo(0.55, 6);
+    expect(degraded).toBeCloseTo(0.45, 6);
   });
 
   it('covers generic spawner success and failures', async () => {

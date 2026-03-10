@@ -38,8 +38,8 @@ function evalExpression(
       return input.opts?.[expr.field];
     case 'composite': {
       const values = expr.args.map((arg) => evalExpression(arg, input));
-      if (expr.op === 'concat') return values.filter((item) => item !== undefined).join('');
-      if (expr.op === 'coalesce') return values.find((item) => item !== undefined);
+      if (expr.op === 'concat') return values.map((item) => String(item ?? '')).join('');
+      if (expr.op === 'coalesce') return values.find((item) => item != null);
       if (expr.op === 'default') return values[0] ?? values[1];
       return undefined;
     }

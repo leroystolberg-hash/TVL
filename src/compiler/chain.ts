@@ -18,6 +18,7 @@ export interface CompiledChain {
 export interface ChainStep {
   order: number;
   action: VirtualAction;
+  channel?: string;
   paramBindings: Record<string, ChainParamSource>;
   cachedToolId?: string;
   cachedServerId?: string;
@@ -38,4 +39,3 @@ export interface DataBinding {
 export function buildChainId(sequence: VirtualAction[]): string {
   return `chain:${sequence.join(':')}`;
 }
-

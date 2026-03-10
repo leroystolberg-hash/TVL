@@ -9,6 +9,7 @@ import { EmbeddingCache } from '../../src/embedding/cache.js';
 import {
   createEmbeddingEngine,
   DeterministicMockEmbeddingEngine,
+  EmbeddingError,
   OnnxEmbeddingEngine,
 } from '../../src/embedding/engine.js';
 
@@ -51,7 +52,7 @@ describe('Embedding', () => {
     const deterministic = createEmbeddingEngine({
       modelPath: '/tmp/does-not-exist.onnx',
       dimension: 8,
-      preferOnnx: true,
+      preferOnnx: false,
     });
     expect(deterministic.mode).toBe('deterministic');
 
@@ -66,12 +67,11 @@ describe('Embedding', () => {
     expect(maybeOnnx.mode).toBe('onnx');
   });
 
-  it('falls back to deterministic output when onnx model is missing', async () => {
+  it('throws when onnx model is missing', async () => {
     const engine = new OnnxEmbeddingEngine('/tmp/missing-model.onnx', 8);
-    const one = await engine.embed('fallback');
-    expect(one).toHaveLength(8);
-    const many = await engine.embedBatch(['a', 'b']);
-    expect(many).toHaveLength(2);
-    expect(many[0]).toHaveLength(8);
+    await expect(engine.embed('fallback')).rejects.toMatchObject<Partial<EmbeddingError>>({
+      name: 'EmbeddingError',
+      message: 'ONNX model not found',
+    });
   });
 });

@@ -26,7 +26,8 @@ export async function main(argv = process.argv): Promise<void> {
     .command('serve')
     .description('start TVL service loop')
     .action(async () => {
-      await getCore();
+      const core = await getCore();
+      await core.serve();
       process.stdout.write('tvl-core started\n');
       const timer = setInterval(() => undefined, 60_000);
       const shutdown = async () => {
@@ -39,6 +40,16 @@ export async function main(argv = process.argv): Promise<void> {
       };
       process.on('SIGINT', () => void shutdown());
       process.on('SIGTERM', () => void shutdown());
+    });
+
+  program
+    .command('metrics')
+    .description('export metrics snapshot')
+    .option('--format <format>', 'prometheus|json', 'prometheus')
+    .action(async (options: { format?: string }) => {
+      const core = await getCore();
+      const format = options.format === 'json' ? 'json' : 'prometheus';
+      process.stdout.write(`${core.exportMetrics(format)}\n`);
     });
 
   registerRegisterCommand(program, getCore);

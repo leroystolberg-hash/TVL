@@ -22,3 +22,35 @@ export function logVtiCall(
   logger.info(payload, 'vti_call');
 }
 
+export function logMcpCall(
+  logger: Logger,
+  payload: {
+    server: string;
+    tool: string;
+    status: 'success' | 'error';
+    latencyMs: number;
+  },
+): void {
+  logger.info(payload, 'mcp_call');
+}
+
+export function logProcessRestart(
+  logger: Logger,
+  payload: {
+    server: string;
+    reason: string;
+  },
+): void {
+  logger.warn(payload, 'process_restart');
+}
+
+export function logAuthCheck(
+  logger: Logger,
+  payload: {
+    provider: string;
+    result: 'valid' | 'missing';
+    tool: string;
+  },
+): void {
+  logger.info(payload, 'auth_check');
+}

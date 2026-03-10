@@ -19,7 +19,8 @@ function db(): Database.Database {
 
 describe('Registry', () => {
   it('register/unregister through hot plug', async () => {
-    const registry = new ToolRegistry(db());
+    const database = db();
+    const registry = new ToolRegistry(database);
     const tlb = new ToolTLB();
     const events: string[] = [];
     const hotPlug = new HotPlugService(
@@ -52,6 +53,10 @@ describe('Registry', () => {
     expect(registry.listTools()).toHaveLength(1);
     await hotPlug.removeServer('srv1');
     expect(registry.listServers()).toHaveLength(0);
+    const embeddingRows = database
+      .prepare('SELECT COUNT(*) AS count FROM tool_embeddings')
+      .get() as { count: number };
+    expect(embeddingRows.count).toBe(0);
     expect(events).toEqual(['start', 'stop']);
   });
 
@@ -74,4 +79,3 @@ describe('Registry', () => {
     expect(indexed[0].paramTemplate.body).toBeDefined();
   });
 });
-

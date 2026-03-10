@@ -56,6 +56,11 @@ export class ToolMMU {
   private readonly authGraph: AuthGraph;
   private readonly config: MmuConfig;
   private readonly tlbStub: MmuTlbStub;
+  private readonly onAuthCheck?: (payload: {
+    provider: string;
+    result: 'valid' | 'missing';
+    toolId: string;
+  }) => void;
 
   constructor(
     entityResolver: EntityResolver,
@@ -64,6 +69,11 @@ export class ToolMMU {
     authGraph: AuthGraph,
     config: MmuConfig,
     tlbStub: MmuTlbStub = new NoopMmuTlbStub(),
+    onAuthCheck?: (payload: {
+      provider: string;
+      result: 'valid' | 'missing';
+      toolId: string;
+    }) => void,
   ) {
     this.entityResolver = entityResolver;
     this.registry = registry;
@@ -71,6 +81,7 @@ export class ToolMMU {
     this.authGraph = authGraph;
     this.config = config;
     this.tlbStub = tlbStub;
+    this.onAuthCheck = onAuthCheck;
   }
 
   async resolve(call: VirtualCall): Promise<ConcreteCall> {
@@ -87,6 +98,7 @@ export class ToolMMU {
       embeddingEngine: this.embeddingEngine,
       authGraph: this.authGraph,
       minScore: this.config.minMatchScore,
+      onAuthCheck: this.onAuthCheck,
     });
     trace.capabilityMatchingMs = performance.now() - t1;
     trace.candidatesEvaluated = match.candidatesEvaluated;
@@ -166,4 +178,3 @@ export class ToolMMU {
     return out;
   }
 }
-

@@ -25,11 +25,69 @@ function embeddingToBuffer(input: Float32Array): Buffer {
   return Buffer.from(input.buffer);
 }
 
+export interface SemanticToolMatch {
+  toolId: string;
+  distance: number;
+}
+
 export class ToolRegistry {
+  private static vecWarningEmittedGlobal = false;
   private db: Database.Database;
+  private vecEnabled: boolean;
 
   constructor(db: Database.Database) {
     this.db = db;
+    this.vecEnabled = this.detectVecEnabled();
+  }
+
+  private detectVecEnabled(): boolean {
+    const row = this.db
+      .prepare(`SELECT sql FROM sqlite_master WHERE name = 'tool_embeddings' LIMIT 1`)
+      .get() as { sql?: string } | undefined;
+    const sql = row?.sql;
+    const enabled = typeof sql === 'string' && sql.toLowerCase().includes('using vec0');
+    if (!enabled) {
+      this.warnVecUnavailable('schema_not_vec0');
+    }
+    return enabled;
+  }
+
+  private warnVecUnavailable(reason: string): void {
+    if (ToolRegistry.vecWarningEmittedGlobal) return;
+    ToolRegistry.vecWarningEmittedGlobal = true;
+    process.emitWarning('sqlite-vec extension unavailable; semantic matching degrades to exact match', {
+      code: 'TVL_VEC_DISABLED',
+      detail: reason,
+    });
+  }
+
+  isVectorSearchEnabled(): boolean {
+    return this.vecEnabled;
+  }
+
+  findSemanticToolMatches(queryEmbedding: Float32Array, limit = 20): SemanticToolMatch[] {
+    if (!this.vecEnabled) return [];
+    try {
+      const rows = this.db
+        .prepare(
+          `
+        SELECT tool_id, distance
+        FROM tool_embeddings
+        WHERE embedding MATCH ?
+        ORDER BY distance
+        LIMIT ?
+      `,
+        )
+        .all(embeddingToBuffer(queryEmbedding), limit) as Array<{ tool_id: string; distance: number }>;
+      return rows.map((row) => ({
+        toolId: row.tool_id,
+        distance: row.distance,
+      }));
+    } catch (error) {
+      this.vecEnabled = false;
+      this.warnVecUnavailable(error instanceof Error ? error.message : String(error));
+      return [];
+    }
   }
 
   upsertServer(server: RegisteredServer): void {
@@ -68,10 +126,23 @@ export class ToolRegistry {
 
   removeServer(serverId: string): void {
     const tx = this.db.transaction((id: string) => {
+      this.db.prepare('DELETE FROM tool_embeddings WHERE tool_id IN (SELECT id FROM tools WHERE server_id = ?)').run(id);
       this.db.prepare('DELETE FROM tools WHERE server_id = ?').run(id);
       this.db.prepare('DELETE FROM servers WHERE id = ?').run(id);
     });
     tx(serverId);
+  }
+
+  removeTool(toolId: string): void {
+    const tx = this.db.transaction((id: string) => {
+      this.db.prepare('DELETE FROM tool_embeddings WHERE tool_id = ?').run(id);
+      this.db.prepare('DELETE FROM tools WHERE id = ?').run(id);
+    });
+    tx(toolId);
+  }
+
+  upsertTool(tool: RegisteredTool): void {
+    this.upsertTools([tool]);
   }
 
   listServers(): RegisteredServer[] {
@@ -231,4 +302,3 @@ export class ToolRegistry {
       .run({ id: toolId, call_count: callCount, success_rate: successRate, avg_latency: avgLatencyMs });
   }
 }
-

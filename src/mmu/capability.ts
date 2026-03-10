@@ -27,22 +27,51 @@ export async function matchCapability(input: {
   embeddingEngine: EmbeddingEngine;
   authGraph: AuthGraph;
   minScore: number;
+  onAuthCheck?: (payload: { provider: string; result: 'valid' | 'missing'; toolId: string }) => void;
 }): Promise<CapabilityMatch> {
-  const tools = input.registry.listTools();
-  if (tools.length === 0) throw new MatchError('no_tools_registered');
-  await input.embeddingEngine.embed(`${input.call.action}:${input.call.via ? JSON.stringify(input.call.via) : 'none'}`);
+  const allTools = input.registry.listTools();
+  if (allTools.length === 0) throw new MatchError('no_tools_registered');
+
+  const channel = typeof input.call.via === 'string' ? input.call.via : '';
+  const operation = input.call.operation ?? '';
+  const queryText = `${input.call.action} ${channel} ${operation}`.trim();
+  const queryEmbedding = await input.embeddingEngine.embed(queryText);
+
+  const semanticMatches = input.registry.findSemanticToolMatches(queryEmbedding, 20);
+  const semanticDistanceByToolId = new Map<string, number>();
+  for (const item of semanticMatches) {
+    semanticDistanceByToolId.set(item.toolId, item.distance);
+  }
+  const candidateTools =
+    input.registry.isVectorSearchEnabled() && semanticMatches.length > 0
+      ? allTools.filter((tool) => semanticDistanceByToolId.has(tool.id))
+      : allTools;
+
   const authScoreByToolId = new Map<string, number>();
-  for (const tool of tools) {
-    authScoreByToolId.set(tool.id, input.authGraph.authScoreForTool(tool));
+  for (const tool of candidateTools) {
+    const score = input.authGraph.authScoreForTool(tool);
+    authScoreByToolId.set(tool.id, score);
+    if (tool.requiredAuth.length === 0) {
+      input.onAuthCheck?.({ provider: 'none', result: 'valid', toolId: tool.id });
+    } else {
+      for (const requirement of tool.requiredAuth) {
+        input.onAuthCheck?.({
+          provider: requirement.provider,
+          result: score >= 1 ? 'valid' : 'missing',
+          toolId: tool.id,
+        });
+      }
+    }
   }
   const healthScoreByServerId = new Map(
     input.registry.listServers().map((server) => [server.id, server.healthScore] as const),
   );
   const ranked = rankCapabilityCandidates({
     call: input.call,
-    tools,
+    tools: candidateTools,
     authScoreByToolId,
     healthScoreByServerId,
+    semanticDistanceByToolId,
   });
   if (ranked.length === 0) throw new MatchError('no_capability_match', { action: input.call.action });
   const best = ranked[0];
@@ -55,4 +84,3 @@ export async function matchCapability(input: {
   }
   return { tool: best.tool, score: best.score, candidatesEvaluated: ranked.length };
 }
-

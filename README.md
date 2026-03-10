@@ -28,7 +28,7 @@ npx tvl-core register --id local-node --name "Local Node MCP" --runtime node --c
 npx tvl-core status
 
 # Test a virtual action
-npx tvl-core test-action send --target "alice@example.com" --via email --content "Hello"
+npx tvl-core test send --target "alice@example.com" --via email --content "Hello"
 ```
 
 ## CLI Reference
@@ -38,7 +38,7 @@ npx tvl-core --help
 npx tvl-core serve --help
 npx tvl-core status
 npx tvl-core register --help
-npx tvl-core test-action --help
+npx tvl-core test --help
 npx tvl-core cache --help
 npx tvl-core chains --help
 ```
@@ -47,7 +47,7 @@ Main command groups:
 - `serve`: run TVL runtime
 - `register`: register MCP server/runtime config
 - `status`: show server health, TLB stats, chain stats
-- `test-action`: execute one VTI action end-to-end
+- `test`: execute one VTI action end-to-end
 - `cache`: TLB operations (`stats`, `warm`, `clear`)
 - `chains`: compiled chain management (`list`, `inspect`, `invalidate`)
 

@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 import { TvlCore } from '../../src/index.js';
 import type { TvlConfig } from '../../src/config/types.js';
+import { DeterministicMockEmbeddingEngine } from '../../src/embedding/engine.js';
 import { VirtualAction } from '../../src/vti/actions.js';
 import { NODE_MOCK_SERVER_SOURCE } from '../fixtures/mock-mcp-server.js';
 
@@ -47,7 +48,10 @@ function config(dbPath: string): TvlConfig {
 describe('Chain compilation integration', () => {
   it('compiles chains after repeated sequences', async () => {
     const dir = mkdtempSync(resolve(tmpdir(), 'tvl-chain-'));
-    const core = new TvlCore({ config: config(resolve(dir, 'tvl.db')) });
+    const core = new TvlCore({
+      config: config(resolve(dir, 'tvl.db')),
+      embeddingEngine: new DeterministicMockEmbeddingEngine(384),
+    });
     await core.registerServer({
       id: 'srv-chain',
       name: 'srv-chain',
@@ -66,6 +70,15 @@ describe('Chain compilation integration', () => {
     }
     const chains = await core.listChains();
     expect(chains.length).toBeGreaterThan(0);
+    const compiled = await core.execute({
+      action: VirtualAction.Send,
+      via: 'email',
+      target: 'alice@example.com',
+      content: 'compiled path',
+      context: { sessionId: 'seq-1', userId: 'u1', timestamp: Date.now() + 1000 },
+    });
+    expect(compiled.status.type).toBe('success');
+    expect(compiled.meta.resolutionSource).toBe('compiled_chain');
     await core.shutdown();
   });
 });

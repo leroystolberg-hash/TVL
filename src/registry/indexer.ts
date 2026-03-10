@@ -84,7 +84,8 @@ export async function indexToolSchemas(
   const result: RegisteredTool[] = [];
   for (const tool of tools) {
     const description = tool.description ?? '';
-    const embedding = await embeddingEngine.embed(`${tool.name}\n${description}`);
+    const embeddingSource = description.length > 0 ? description : tool.name;
+    const embedding = await embeddingEngine.embed(embeddingSource);
     result.push({
       id: tool.id ?? `${serverId}.${tool.name}`,
       name: tool.name,

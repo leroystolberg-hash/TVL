@@ -81,5 +81,102 @@ describe('MMU parameter mapping', () => {
     server.close();
     expect(inferred.missingField).toBe('inferred');
   });
-});
 
+  it('evaluates composite expressions: concat, coalesce, default', () => {
+    const mapped = mapParametersDeterministic({
+      call: {
+        action: VirtualAction.Send,
+        content: 'hello',
+        target: 'bob',
+        opts: {},
+      },
+      tool: {
+        id: 'mock.composite',
+        name: 'composite',
+        description: '',
+        inputSchema: { type: 'object', required: ['title', 'subject', 'format'] },
+        serverId: 's1',
+        mappedActions: [VirtualAction.Send],
+        mappedChannels: [],
+        paramTemplate: {
+          title: {
+            type: 'composite',
+            op: 'concat',
+            args: [
+              { type: 'vti_field', field: 'content' },
+              { type: 'literal', value: ' - ' },
+              { type: 'vti_field', field: 'target' },
+            ],
+          },
+          subject: {
+            type: 'composite',
+            op: 'coalesce',
+            args: [
+              { type: 'opts_field', field: 'subject' },
+              { type: 'vti_field', field: 'content' },
+            ],
+          },
+          format: {
+            type: 'composite',
+            op: 'default',
+            args: [
+              { type: 'opts_field', field: 'format' },
+              { type: 'literal', value: 'text/plain' },
+            ],
+          },
+        },
+        requiredAuth: [],
+        avgLatencyMs: 0,
+        successRate: 1,
+        callCount: 0,
+      },
+      entities: [],
+    });
+    expect(mapped.concrete.title).toBe('hello - bob');
+    expect(mapped.concrete.subject).toBe('hello');
+    expect(mapped.concrete.format).toBe('text/plain');
+
+    const mappedWithOpts = mapParametersDeterministic({
+      call: {
+        action: VirtualAction.Send,
+        content: 'hello',
+        target: 'bob',
+        opts: { subject: 'custom', format: 'text/html' },
+      },
+      tool: {
+        id: 'mock.composite',
+        name: 'composite',
+        description: '',
+        inputSchema: { type: 'object', required: ['subject', 'format'] },
+        serverId: 's1',
+        mappedActions: [VirtualAction.Send],
+        mappedChannels: [],
+        paramTemplate: {
+          subject: {
+            type: 'composite',
+            op: 'coalesce',
+            args: [
+              { type: 'opts_field', field: 'subject' },
+              { type: 'vti_field', field: 'content' },
+            ],
+          },
+          format: {
+            type: 'composite',
+            op: 'default',
+            args: [
+              { type: 'opts_field', field: 'format' },
+              { type: 'literal', value: 'text/plain' },
+            ],
+          },
+        },
+        requiredAuth: [],
+        avgLatencyMs: 0,
+        successRate: 1,
+        callCount: 0,
+      },
+      entities: [],
+    });
+    expect(mappedWithOpts.concrete.subject).toBe('custom');
+    expect(mappedWithOpts.concrete.format).toBe('text/html');
+  });
+});

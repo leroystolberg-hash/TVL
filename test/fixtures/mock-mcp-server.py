@@ -18,11 +18,11 @@ tools = [
     },
     {
         "name": "mock.fetch",
-        "description": "fetch memory value",
+        "description": "fetch file content",
         "inputSchema": {
             "type": "object",
-            "properties": {"key": {"type": "string"}},
-            "required": ["key"],
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
         },
     },
 ]
@@ -44,6 +44,14 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}})
     elif method == "tools/call":
         params = req.get("params", {})
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"name": params.get("name"), "args": params.get("arguments", {}), "ok": True}})
+        name = params.get("name")
+        args = params.get("arguments", {})
+        if name not in ["mock.send", "mock.fetch"]:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": "tool not found"}})
+            continue
+        if isinstance(args, dict) and args.get("body") == "__FAIL__":
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": "forced failure"}})
+            continue
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"name": name, "args": args, "ok": True}})
     else:
         send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "method not found"}})

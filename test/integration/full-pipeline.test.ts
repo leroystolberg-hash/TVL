@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 import { TvlCore } from '../../src/index.js';
 import type { TvlConfig } from '../../src/config/types.js';
+import { DeterministicMockEmbeddingEngine } from '../../src/embedding/engine.js';
 import { VirtualAction } from '../../src/vti/actions.js';
 import { NODE_MOCK_SERVER_SOURCE } from '../fixtures/mock-mcp-server.js';
 
@@ -47,7 +48,10 @@ function testConfig(dbPath: string): TvlConfig {
 describe('Full pipeline integration', () => {
   it('TLB miss then TLB hit on repeated call', async () => {
     const dir = mkdtempSync(resolve(tmpdir(), 'tvl-full-'));
-    const core = new TvlCore({ config: testConfig(resolve(dir, 'tvl.db')) });
+    const core = new TvlCore({
+      config: testConfig(resolve(dir, 'tvl.db')),
+      embeddingEngine: new DeterministicMockEmbeddingEngine(384),
+    });
     await core.registerServer({
       id: 'srv',
       name: 'srv',
@@ -93,7 +97,10 @@ rl.on('line', (line) => {
 });
 `;
     const dir = mkdtempSync(resolve(tmpdir(), 'tvl-restart-'));
-    const core = new TvlCore({ config: testConfig(resolve(dir, 'tvl.db')) });
+    const core = new TvlCore({
+      config: testConfig(resolve(dir, 'tvl.db')),
+      embeddingEngine: new DeterministicMockEmbeddingEngine(384),
+    });
     await core.registerServer({
       id: 'srv2',
       name: 'srv2',
