@@ -1,0 +1,42 @@
+{
+  "name": "@openclaw/tvl",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "tvl-core": "dist/cli/bin.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "postinstall": "node scripts/postinstall.mjs",
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "lint": "tsc --noEmit",
+    "start": "node dist/cli/bin.js serve"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.0",
+    "better-sqlite3": "^11.7.0",
+    "sqlite-vec": "^0.1.6",
+    "onnxruntime-node": "^1.21.0",
+    "ajv": "^8.17.1",
+    "commander": "^13.1.0",
+    "pino": "^9.6.0",
+    "toml": "^3.0.0",
+    "which": "^5.0.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "vitest": "^2.1.0",
+    "@vitest/coverage-v8": "^2.1.0",
+    "typescript": "^5.7.0",
+    "@types/better-sqlite3": "^7.6.0",
+    "@types/which": "^3.0.0",
+    "@types/node": "^22.0.0"
+  }
+}
